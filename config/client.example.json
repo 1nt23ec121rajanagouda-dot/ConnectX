@@ -1,0 +1,10 @@
+{
+  "host": "127.0.0.1",
+  "port": 8443,
+  "ca_cert_file": "certs/ca.crt",
+  "server_hostname": "localhost",
+  "heartbeat_interval_sec": 15,
+  "reconnect_base_ms": 250,
+  "reconnect_max_ms": 10000,
+  "auto_reconnect": true
+}

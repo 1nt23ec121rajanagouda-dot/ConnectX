@@ -1,0 +1,16 @@
+services:
+  connectx-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: connectx-server
+    ports:
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - connectx_data:/app/data
+      - connectx_certs:/app/certs
+    restart: unless-stopped
+
+volumes:
+  connectx_data:
+  connectx_certs:

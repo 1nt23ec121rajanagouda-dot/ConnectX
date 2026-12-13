@@ -1,0 +1,41 @@
+name: ConnectX CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  linux-gcc-sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config \
+            libboost-dev libssl-dev libsqlite3-dev libsodium-dev nlohmann-json3-dev libgtest-dev
+      - name: Configure & build cli-only
+        run: cmake --preset cli-only && cmake --build --preset cli-only -j 4
+      - name: Run CTest (cli-only)
+        run: ctest --test-dir build/cli-only --output-on-failure
+      - name: Configure & build ASan+UBSan
+        run: cmake --preset asan-ubsan && cmake --build --preset asan-ubsan -j 4
+      - name: Run CTest (ASan+UBSan)
+        run: ctest --preset asan-ubsan --output-on-failure
+      - name: Configure & build TSan
+        run: cmake --preset tsan && cmake --build --preset tsan -j 4
+      - name: Run CTest (TSan)
+        run: ctest --preset tsan --output-on-failure
+
+  macos-clang:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: brew install boost openssl@3 sqlite nlohmann-json libsodium googletest ninja qtbase
+      - name: Configure & build default (with Qt 6 GUI)
+        run: cmake --preset default && cmake --build --preset default -j 4
+      - name: Run CTest (default)
+        run: ctest --preset default --output-on-failure

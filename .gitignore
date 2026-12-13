@@ -1,0 +1,23 @@
+# Build output and IDE files
+build/
+build-*/
+cmake-build-*/
+.DS_Store
+
+# Local secrets, TLS keys, and SQLite databases
+certs/*.key
+certs/*.pem
+certs/*.srl
+certs/*.csr
+certs/*.crt
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+.env
+local_data/
+benchmark_results/*.json
+benchmark_results/*.csv

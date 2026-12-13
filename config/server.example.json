@@ -1,0 +1,22 @@
+{
+  "bind_host": "127.0.0.1",
+  "port": 8443,
+  "io_threads": 4,
+  "auth_workers": 2,
+  "auth_queue_capacity": 256,
+  "db_path": "local_data/connectx.db",
+  "db_busy_timeout_ms": 5000,
+  "tls_cert_file": "certs/server.crt",
+  "tls_key_file": "certs/server.key",
+  "heartbeat_interval_sec": 20,
+  "idle_timeout_sec": 65,
+  "max_pending_out_frames": 256,
+  "max_pending_out_bytes": 1048576,
+  "login_rate_burst": 10,
+  "login_rate_per_sec": 2.0,
+  "message_rate_burst": 30,
+  "message_rate_per_sec": 15.0,
+  "argon2_ops_limit": 2,
+  "argon2_mem_limit_bytes": 16777216,
+  "log_level": "info"
+}
