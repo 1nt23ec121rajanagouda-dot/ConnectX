@@ -642,8 +642,12 @@ void ClientCore::dispatch_incoming(const nlohmann::json& frame) {
                 {"message_ids", {mid}},
             });
         }
-        if (is_new && cbs.on_chat_message) {
-            cbs.on_chat_message(frame);
+        if (is_new) {
+            if (cbs.on_chat_message) {
+                cbs.on_chat_message(frame);
+            }
+        } else if (cbs.on_duplicate_chat_message) {
+            cbs.on_duplicate_chat_message(frame);
         }
         return;
     }

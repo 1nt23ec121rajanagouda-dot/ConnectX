@@ -16,6 +16,9 @@ struct ServerConfig {
     std::size_t auth_queue_capacity = 256;
     std::string db_path = "local_data/connectx.db";
     int db_busy_timeout_ms = 5000;
+    std::size_t db_queue_capacity = 2048;
+    std::size_t db_batch_max_ops = 32;
+    std::size_t db_batch_max_wait_us = 250;
     std::string tls_cert_file = "certs/server.crt";
     std::string tls_key_file = "certs/server.key";
     std::uint32_t heartbeat_interval_sec = 20;
@@ -51,6 +54,15 @@ struct ServerConfig {
         if (j.contains("db_path") && j["db_path"].is_string()) out.db_path = j["db_path"];
         if (j.contains("db_busy_timeout_ms") && j["db_busy_timeout_ms"].is_number_integer()) {
             out.db_busy_timeout_ms = j["db_busy_timeout_ms"];
+        }
+        if (j.contains("db_queue_capacity") && j["db_queue_capacity"].is_number_unsigned()) {
+            out.db_queue_capacity = j["db_queue_capacity"];
+        }
+        if (j.contains("db_batch_max_ops") && j["db_batch_max_ops"].is_number_unsigned()) {
+            out.db_batch_max_ops = j["db_batch_max_ops"];
+        }
+        if (j.contains("db_batch_max_wait_us") && j["db_batch_max_wait_us"].is_number_unsigned()) {
+            out.db_batch_max_wait_us = j["db_batch_max_wait_us"];
         }
         if (j.contains("tls_cert_file") && j["tls_cert_file"].is_string()) out.tls_cert_file = j["tls_cert_file"];
         if (j.contains("tls_key_file") && j["tls_key_file"].is_string()) out.tls_key_file = j["tls_key_file"];

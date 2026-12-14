@@ -30,6 +30,7 @@ struct ClientCallbacks {
     std::function<void(ConnectionState state, const std::string& detail)> on_connection_state;
     std::function<void(const nlohmann::json& auth_ok)> on_auth_ok;
     std::function<void(const nlohmann::json& msg)> on_chat_message;
+    std::function<void(const nlohmann::json& msg)> on_duplicate_chat_message;
     std::function<void(const nlohmann::json& msg)> on_broadcast;
     std::function<void(const nlohmann::json& ev)> on_presence;
     std::function<void(const nlohmann::json& ev)> on_group_event;

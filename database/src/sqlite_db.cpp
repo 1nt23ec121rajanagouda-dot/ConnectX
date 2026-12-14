@@ -43,9 +43,64 @@ bool SqliteDb::open(const std::string& path, int busy_timeout_ms, std::string& e
 }
 
 void SqliteDb::close() {
+    stmt_begin_immediate_.finalize();
+    stmt_commit_.finalize();
+    stmt_rollback_.finalize();
+    stmt_savepoint_.finalize();
+    stmt_release_sp_.finalize();
+    stmt_rollback_sp_.finalize();
     if (db_ != nullptr) {
         sqlite3_close_v2(db_);
         db_ = nullptr;
+    }
+}
+
+bool SqliteDb::exec_cached(Statement& stmt, std::string_view sql, std::string& err) {
+    if (!db_) {
+        err = "database not open";
+        return false;
+    }
+    if (!stmt.is_prepared()) {
+        if (!stmt.prepare(db_, sql, err)) {
+            return false;
+        }
+    }
+    StatementResetGuard guard(stmt);
+    return stmt.step(err) != Statement::StepResult::Error;
+}
+
+bool SqliteDb::begin_immediate(std::string& err) {
+    return exec_cached(stmt_begin_immediate_, "BEGIN IMMEDIATE;", err);
+}
+
+bool SqliteDb::commit(std::string& err) {
+    return exec_cached(stmt_commit_, "COMMIT;", err);
+}
+
+void SqliteDb::rollback() {
+    if (!db_) return;
+    std::string ignored;
+    if (!exec_cached(stmt_rollback_, "ROLLBACK;", ignored)) {
+        exec("ROLLBACK;", ignored);
+    }
+}
+
+bool SqliteDb::savepoint(std::string& err) {
+    return exec_cached(stmt_savepoint_, "SAVEPOINT cx_op;", err);
+}
+
+bool SqliteDb::release_savepoint(std::string& err) {
+    return exec_cached(stmt_release_sp_, "RELEASE SAVEPOINT cx_op;", err);
+}
+
+void SqliteDb::rollback_to_savepoint() {
+    if (!db_) return;
+    std::string ignored;
+    if (!exec_cached(stmt_rollback_sp_, "ROLLBACK TO SAVEPOINT cx_op;", ignored)) {
+        exec("ROLLBACK TO SAVEPOINT cx_op;", ignored);
+    }
+    if (!exec_cached(stmt_release_sp_, "RELEASE SAVEPOINT cx_op;", ignored)) {
+        exec("RELEASE SAVEPOINT cx_op;", ignored);
     }
 }
 
@@ -73,17 +128,19 @@ std::string SqliteDb::last_error() const {
 }
 
 Statement::~Statement() {
+    finalize();
+}
+
+void Statement::finalize() noexcept {
     if (stmt_ != nullptr) {
         sqlite3_finalize(stmt_);
         stmt_ = nullptr;
     }
+    db_ = nullptr;
 }
 
 bool Statement::prepare(sqlite3* db, std::string_view sql, std::string& err) {
-    if (stmt_ != nullptr) {
-        sqlite3_finalize(stmt_);
-        stmt_ = nullptr;
-    }
+    finalize();
     db_ = db;
     const int rc = sqlite3_prepare_v2(db_, sql.data(), static_cast<int>(sql.size()), &stmt_, nullptr);
     if (rc != SQLITE_OK) {
@@ -153,7 +210,7 @@ Transaction::~Transaction() {
 }
 
 bool Transaction::begin_immediate(std::string& err) {
-    if (!db_.exec("BEGIN IMMEDIATE;", err)) {
+    if (!db_.begin_immediate(err)) {
         return false;
     }
     active_ = true;
@@ -166,7 +223,7 @@ bool Transaction::commit(std::string& err) {
         err = "Transaction not active";
         return false;
     }
-    if (!db_.exec("COMMIT;", err)) {
+    if (!db_.commit(err)) {
         return false;
     }
     committed_ = true;
@@ -176,8 +233,7 @@ bool Transaction::commit(std::string& err) {
 
 void Transaction::rollback() {
     if (active_ && !committed_) {
-        std::string ignored;
-        db_.exec("ROLLBACK;", ignored);
+        db_.rollback();
         active_ = false;
     }
 }

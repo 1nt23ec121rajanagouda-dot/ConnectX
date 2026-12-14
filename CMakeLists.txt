@@ -170,6 +170,8 @@ if(CONNECTX_BUILD_TESTS)
         tests/test_database_and_auth.cpp
         tests/test_integration_chat.cpp
         tests/test_resilience.cpp
+        tests/test_benchmark_tracker.cpp
+        tests/test_db_batching_and_concurrency.cpp
     )
     target_link_libraries(connectx_tests PRIVATE
         connectx_server_lib

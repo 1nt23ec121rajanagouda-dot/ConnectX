@@ -76,7 +76,10 @@ Server::Server(cx::common::ServerConfig config)
       io_ctx_(static_cast<int>(config_.io_threads > 0 ? config_.io_threads : 1)),
       ssl_ctx_(boost::asio::ssl::context::tls_server),
       acceptor_(io_ctx_),
-      db_exec_(metrics_),
+      db_exec_(metrics_,
+               config_.db_queue_capacity,
+               config_.db_batch_max_ops,
+               std::chrono::microseconds(config_.db_batch_max_wait_us)),
       auth_pool_(metrics_, config_.auth_workers, config_.auth_queue_capacity),
       login_limiter_(config_.login_rate_burst, config_.login_rate_per_sec),
       msg_limiter_(config_.message_rate_burst, config_.message_rate_per_sec) {}
@@ -641,24 +644,27 @@ void Server::handle_send_private(const std::shared_ptr<Session>& session,
     }
 
     // Sender identity derived strictly from authenticated session; any `from` field is ignored.
-    const std::int64_t sender_id = session->user_id();
-    const std::string body_hash = cx::security::sha256_hex("private|" + to_canonical + "|" + text);
-    const std::int64_t now_ms = cx::common::now_utc_ms();
+    cx::db::BatchPrivateWrite req;
+    req.sender_id = session->user_id();
+    req.client_message_id = client_msg_id;
+    req.recipient_canonical = to_canonical;
+    req.body = text;
+    req.body_sha256 = cx::security::sha256_hex("private|" + to_canonical + "|" + text);
+    req.now_ms = cx::common::now_utc_ms();
 
-    const bool db_ok = db_exec_.submit(
+    const bool db_ok = db_exec_.submit_private_message(
         session->strand_executor(),
-        [sender_id, client_msg_id, to_canonical, text, body_hash, now_ms](cx::db::Store& store) {
-            return store.store_private_message(
-                sender_id, client_msg_id, to_canonical, text, body_hash, now_ms);
-        },
+        std::move(req),
         [this, session, req_id, client_msg_id](cx::db::StoredMessageResult res) {
             if (res.status == cx::db::StoreStatus::Duplicate) {
+                metrics_->db_send_private_ok.fetch_add(1, std::memory_order_relaxed);
                 metrics_->messages_idempotent_hits.fetch_add(1, std::memory_order_relaxed);
                 session->send_json(cx::protocol::make_ack_json(
                     req_id, client_msg_id, res.message.id, "STORED", res.message.created_at_ms, true));
                 return;
             }
             if (res.status != cx::db::StoreStatus::Ok) {
+                metrics_->db_send_private_errors.fetch_add(1, std::memory_order_relaxed);
                 session->send_error(
                     req_id,
                     res.error_code.empty() ? store_status_default_code(res.status) : res.error_code,
@@ -666,6 +672,7 @@ void Server::handle_send_private(const std::shared_ptr<Session>& session,
                 return;
             }
 
+            metrics_->db_send_private_ok.fetch_add(1, std::memory_order_relaxed);
             metrics_->messages_stored.fetch_add(1, std::memory_order_relaxed);
             session->send_json(cx::protocol::make_ack_json(
                 req_id, client_msg_id, res.message.id, "STORED", res.message.created_at_ms, false));
@@ -678,6 +685,7 @@ void Server::handle_send_private(const std::shared_ptr<Session>& session,
             }
         });
     if (!db_ok) {
+        metrics_->db_send_private_rejected.fetch_add(1, std::memory_order_relaxed);
         session->send_error(req_id, "SERVER_BUSY", "Database queue saturated");
     }
 }
@@ -1208,35 +1216,47 @@ void Server::handle_fetch_history(const std::shared_ptr<Session>& session,
 void Server::handle_ack_delivered(const std::shared_ptr<Session>& session,
                                   const std::string& req_id,
                                   const nlohmann::json& frame) {
+    metrics_->db_ack_delivered_frames.fetch_add(1, std::memory_order_relaxed);
     if (!frame.contains("message_ids") || !frame["message_ids"].is_array()) {
+        metrics_->db_ack_delivered_errors.fetch_add(1, std::memory_order_relaxed);
         session->send_error(req_id, "VALIDATION_ERROR", "Field 'message_ids' array required");
         return;
     }
     std::vector<std::int64_t> ids;
     const auto& arr = frame["message_ids"];
     if (arr.size() > 500) {
+        metrics_->db_ack_delivered_errors.fetch_add(1, std::memory_order_relaxed);
         session->send_error(req_id, "VALIDATION_ERROR", "Too many message_ids in single ACK_DELIVERED");
         return;
     }
     ids.reserve(arr.size());
     for (const auto& v : arr) {
         if (!v.is_number_integer()) {
+            metrics_->db_ack_delivered_errors.fetch_add(1, std::memory_order_relaxed);
             session->send_error(req_id, "VALIDATION_ERROR", "message_ids must contain integers");
             return;
         }
         ids.push_back(v.get<std::int64_t>());
     }
 
-    const std::int64_t uid = session->user_id();
-    const std::int64_t now_ms = cx::common::now_utc_ms();
+    cx::db::BatchDeliveredWrite req;
+    req.recipient_id = session->user_id();
+    req.message_ids = std::move(ids);
+    req.now_ms = cx::common::now_utc_ms();
 
-    const bool ok = db_exec_.submit(
+    const bool ok = db_exec_.submit_mark_delivered(
         session->strand_executor(),
-        [uid, ids = std::move(ids), now_ms](cx::db::Store& store) {
-            return store.mark_delivered(uid, ids, now_ms);
-        },
-        [this, session, req_id](std::vector<cx::db::ReceiptTransition> transitions) {
-            for (const auto& t : transitions) {
+        std::move(req),
+        [this, session, req_id](cx::db::BatchDeliveredResult res) {
+            if (!res.ok) {
+                metrics_->db_ack_delivered_errors.fetch_add(1, std::memory_order_relaxed);
+                if (!req_id.empty()) {
+                    session->send_error(req_id, "DB_ERROR", res.error_message);
+                }
+                return;
+            }
+            metrics_->db_ack_delivered_ok.fetch_add(1, std::memory_order_relaxed);
+            for (const auto& t : res.transitions) {
                 metrics_->receipts_updated.fetch_add(1, std::memory_order_relaxed);
                 if (auto sender_sess = registry_.find_session(t.sender_id)) {
                     sender_sess->send_json({
@@ -1253,10 +1273,11 @@ void Server::handle_ack_delivered(const std::shared_ptr<Session>& session,
             }
             if (!req_id.empty()) {
                 session->send_json(cx::protocol::make_ok_json(
-                    req_id, "ACK_DELIVERED", {{"updated_count", transitions.size()}}));
+                    req_id, "ACK_DELIVERED", {{"updated_count", res.transitions.size()}}));
             }
         });
     if (!ok) {
+        metrics_->db_ack_delivered_rejected.fetch_add(1, std::memory_order_relaxed);
         session->send_error(req_id, "SERVER_BUSY", "Database queue saturated");
     }
 }

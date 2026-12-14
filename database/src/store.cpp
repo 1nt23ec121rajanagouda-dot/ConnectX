@@ -1,5 +1,6 @@
 #include "cx/db/store.hpp"
 
+#include "cx/common/metrics.hpp"
 #include "cx/common/time_util.hpp"
 
 #include <algorithm>
@@ -13,6 +14,7 @@ bool is_sqlite_constraint_error(const std::string& err) {
 }  // namespace
 
 bool Store::open_and_migrate(const std::string& db_path, int busy_timeout_ms, std::string& err) {
+    clear_prepared_statements();
     if (!db_.open(db_path, busy_timeout_ms, err)) {
         return false;
     }
@@ -36,7 +38,29 @@ bool Store::open_and_migrate(const std::string& db_path, int busy_timeout_ms, st
 }
 
 void Store::close() {
+    clear_prepared_statements();
     db_.close();
+}
+
+bool Store::prepare_once(Statement& stmt, std::string_view sql, std::string& err) {
+    if (stmt.is_prepared()) return true;
+    return stmt.prepare(db_.handle(), sql, err);
+}
+
+void Store::clear_prepared_statements() noexcept {
+    hot_.find_user_canonical.finalize();
+    hot_.find_user_id.finalize();
+    hot_.priv_chk_idemp.finalize();
+    hot_.priv_ins_msg.finalize();
+    hot_.priv_ins_recip.finalize();
+    hot_.mark_deliv_sel.finalize();
+    hot_.mark_deliv_upd.finalize();
+    hot_.grp_find.finalize();
+    hot_.grp_chk_member.finalize();
+    hot_.grp_chk_idemp.finalize();
+    hot_.grp_ins_msg.finalize();
+    hot_.grp_ins_snap.finalize();
+    hot_.grp_list_recips.finalize();
 }
 
 int Store::schema_version() {
@@ -248,11 +272,16 @@ ActionResult Store::create_user(const std::string& display_username,
     out_user.password_hash = password_hash;
     out_user.created_at_ms = now_ms;
 
+    const auto tx_commit_start = cx::common::steady_now_us();
     if (!tx.commit(err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
+    }
+    if (metrics_) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
     }
     res.status = StoreStatus::Ok;
     res.target_user_id = out_user.id;
@@ -261,64 +290,57 @@ ActionResult Store::create_user(const std::string& display_username,
 }
 
 std::optional<UserRecord> Store::find_user_by_canonical(const std::string& canonical_username) {
-    Statement stmt;
     std::string err;
-    if (!stmt.prepare(db_.handle(),
+    if (!prepare_once(hot_.find_user_canonical,
                       "SELECT id, username, username_canonical, password_hash, created_at_ms "
                       "FROM users WHERE username_canonical = ?;",
                       err)) {
         return std::nullopt;
     }
-    stmt.bind_text(1, canonical_username);
-    if (stmt.step(err) == Statement::StepResult::Row) {
+    StatementResetGuard guard(hot_.find_user_canonical);
+    hot_.find_user_canonical.bind_text(1, canonical_username);
+    if (hot_.find_user_canonical.step(err) == Statement::StepResult::Row) {
         UserRecord u;
-        u.id = stmt.col_int64(0);
-        u.username = stmt.col_text(1);
-        u.username_canonical = stmt.col_text(2);
-        u.password_hash = stmt.col_text(3);
-        u.created_at_ms = stmt.col_int64(4);
+        u.id = hot_.find_user_canonical.col_int64(0);
+        u.username = hot_.find_user_canonical.col_text(1);
+        u.username_canonical = hot_.find_user_canonical.col_text(2);
+        u.password_hash = hot_.find_user_canonical.col_text(3);
+        u.created_at_ms = hot_.find_user_canonical.col_int64(4);
         return u;
     }
     return std::nullopt;
 }
 
 std::optional<UserRecord> Store::find_user_by_id(std::int64_t user_id) {
-    Statement stmt;
     std::string err;
-    if (!stmt.prepare(db_.handle(),
+    if (!prepare_once(hot_.find_user_id,
                       "SELECT id, username, username_canonical, password_hash, created_at_ms "
                       "FROM users WHERE id = ?;",
                       err)) {
         return std::nullopt;
     }
-    stmt.bind_int64(1, user_id);
-    if (stmt.step(err) == Statement::StepResult::Row) {
+    StatementResetGuard guard(hot_.find_user_id);
+    hot_.find_user_id.bind_int64(1, user_id);
+    if (hot_.find_user_id.step(err) == Statement::StepResult::Row) {
         UserRecord u;
-        u.id = stmt.col_int64(0);
-        u.username = stmt.col_text(1);
-        u.username_canonical = stmt.col_text(2);
-        u.password_hash = stmt.col_text(3);
-        u.created_at_ms = stmt.col_int64(4);
+        u.id = hot_.find_user_id.col_int64(0);
+        u.username = hot_.find_user_id.col_text(1);
+        u.username_canonical = hot_.find_user_id.col_text(2);
+        u.password_hash = hot_.find_user_id.col_text(3);
+        u.created_at_ms = hot_.find_user_id.col_int64(4);
         return u;
     }
     return std::nullopt;
 }
 
-StoredMessageResult Store::store_private_message(std::int64_t sender_id,
-                                                 const std::string& client_message_id,
-                                                 const std::string& recipient_canonical,
-                                                 const std::string& body,
-                                                 const std::string& body_sha256,
-                                                 std::int64_t now_ms) {
+StoredMessageResult Store::store_private_message_in_tx(std::int64_t sender_id,
+                                                         const std::string& client_message_id,
+                                                         const std::string& recipient_canonical,
+                                                         const std::string& body,
+                                                         const std::string& body_sha256,
+                                                         std::int64_t now_ms) {
     StoredMessageResult res;
     std::string err;
-    Transaction tx(db_);
-    if (!tx.begin_immediate(err)) {
-        res.status = StoreStatus::InternalError;
-        res.error_code = "DB_ERROR";
-        res.error_message = err;
-        return res;
-    }
 
     auto sender_opt = find_user_by_id(sender_id);
     auto peer_opt = find_user_by_canonical(recipient_canonical);
@@ -337,27 +359,34 @@ StoredMessageResult Store::store_private_message(std::int64_t sender_id,
 
     // Idempotency check
     {
-        Statement chk;
-        if (!chk.prepare(db_.handle(),
-                         "SELECT id, conv_type, peer_user_id, body_sha256, created_at_ms "
-                         "FROM messages WHERE sender_id = ? AND client_message_id = ?;",
-                         err)) {
+        if (!prepare_once(hot_.priv_chk_idemp,
+                          "SELECT id, conv_type, peer_user_id, body_sha256, created_at_ms "
+                          "FROM messages WHERE sender_id = ? AND client_message_id = ?;",
+                          err)) {
             res.status = StoreStatus::InternalError;
             res.error_code = "DB_ERROR";
             res.error_message = err;
             return res;
         }
-        chk.bind_int64(1, sender_id);
-        chk.bind_text(2, client_message_id);
-        if (chk.step(err) == Statement::StepResult::Row) {
-            const std::int64_t existing_id = chk.col_int64(0);
-            const std::string existing_type = chk.col_text(1);
-            const std::int64_t existing_peer = chk.col_is_null(2) ? 0 : chk.col_int64(2);
-            const std::string existing_hash = chk.col_text(3);
-            const std::int64_t existing_ts = chk.col_int64(4);
+        StatementResetGuard guard(hot_.priv_chk_idemp);
+        hot_.priv_chk_idemp.bind_int64(1, sender_id);
+        hot_.priv_chk_idemp.bind_text(2, client_message_id);
+        const auto step_res = hot_.priv_chk_idemp.step(err);
+        if (step_res == Statement::StepResult::Error) {
+            res.status = StoreStatus::InternalError;
+            res.error_code = "DB_ERROR";
+            res.error_message = err;
+            return res;
+        }
+        if (step_res == Statement::StepResult::Row) {
+            const std::int64_t existing_id = hot_.priv_chk_idemp.col_int64(0);
+            const std::string existing_type = hot_.priv_chk_idemp.col_text(1);
+            const std::int64_t existing_peer =
+                hot_.priv_chk_idemp.col_is_null(2) ? 0 : hot_.priv_chk_idemp.col_int64(2);
+            const std::string existing_hash = hot_.priv_chk_idemp.col_text(3);
+            const std::int64_t existing_ts = hot_.priv_chk_idemp.col_int64(4);
             if (existing_type == "private" && existing_peer == peer_opt->id &&
                 existing_hash == body_sha256) {
-                tx.commit(err);
                 res.status = StoreStatus::Duplicate;
                 res.message.id = existing_id;
                 res.message.sender_id = sender_id;
@@ -378,57 +407,54 @@ StoredMessageResult Store::store_private_message(std::int64_t sender_id,
         }
     }
 
-    Statement ins_msg;
-    if (!ins_msg.prepare(db_.handle(),
-                         "INSERT INTO messages(sender_id, client_message_id, conv_type, peer_user_id, "
-                         "group_id, body, body_sha256, created_at_ms) "
-                         "VALUES(?, ?, 'private', ?, NULL, ?, ?, ?);",
-                         err)) {
+    if (!prepare_once(hot_.priv_ins_msg,
+                      "INSERT INTO messages(sender_id, client_message_id, conv_type, peer_user_id, "
+                      "group_id, body, body_sha256, created_at_ms) "
+                      "VALUES(?, ?, 'private', ?, NULL, ?, ?, ?);",
+                      err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
     }
-    ins_msg.bind_int64(1, sender_id);
-    ins_msg.bind_text(2, client_message_id);
-    ins_msg.bind_int64(3, peer_opt->id);
-    ins_msg.bind_text(4, body);
-    ins_msg.bind_text(5, body_sha256);
-    ins_msg.bind_int64(6, now_ms);
-    if (ins_msg.step(err) == Statement::StepResult::Error) {
-        res.status = StoreStatus::InternalError;
-        res.error_code = "DB_ERROR";
-        res.error_message = err;
-        return res;
+    {
+        StatementResetGuard guard(hot_.priv_ins_msg);
+        hot_.priv_ins_msg.bind_int64(1, sender_id);
+        hot_.priv_ins_msg.bind_text(2, client_message_id);
+        hot_.priv_ins_msg.bind_int64(3, peer_opt->id);
+        hot_.priv_ins_msg.bind_text(4, body);
+        hot_.priv_ins_msg.bind_text(5, body_sha256);
+        hot_.priv_ins_msg.bind_int64(6, now_ms);
+        if (hot_.priv_ins_msg.step(err) == Statement::StepResult::Error) {
+            res.status = StoreStatus::InternalError;
+            res.error_code = "DB_ERROR";
+            res.error_message = err;
+            return res;
+        }
     }
 
     const std::int64_t msg_id = db_.last_insert_rowid();
 
-    Statement ins_recip;
-    if (!ins_recip.prepare(db_.handle(),
-                           "INSERT INTO message_recipients(message_id, recipient_id, status, stored_at_ms, cancelled) "
-                           "VALUES(?, ?, 0, ?, 0);",
-                           err)) {
+    if (!prepare_once(hot_.priv_ins_recip,
+                      "INSERT INTO message_recipients(message_id, recipient_id, status, stored_at_ms, cancelled) "
+                      "VALUES(?, ?, 0, ?, 0);",
+                      err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
     }
-    ins_recip.bind_int64(1, msg_id);
-    ins_recip.bind_int64(2, peer_opt->id);
-    ins_recip.bind_int64(3, now_ms);
-    if (ins_recip.step(err) == Statement::StepResult::Error) {
-        res.status = StoreStatus::InternalError;
-        res.error_code = "DB_ERROR";
-        res.error_message = err;
-        return res;
-    }
-
-    if (!tx.commit(err)) {
-        res.status = StoreStatus::InternalError;
-        res.error_code = "DB_ERROR";
-        res.error_message = err;
-        return res;
+    {
+        StatementResetGuard guard(hot_.priv_ins_recip);
+        hot_.priv_ins_recip.bind_int64(1, msg_id);
+        hot_.priv_ins_recip.bind_int64(2, peer_opt->id);
+        hot_.priv_ins_recip.bind_int64(3, now_ms);
+        if (hot_.priv_ins_recip.step(err) == Statement::StepResult::Error) {
+            res.status = StoreStatus::InternalError;
+            res.error_code = "DB_ERROR";
+            res.error_message = err;
+            return res;
+        }
     }
 
     res.status = StoreStatus::Ok;
@@ -442,6 +468,45 @@ StoredMessageResult Store::store_private_message(std::int64_t sender_id,
     res.message.body = body;
     res.message.created_at_ms = now_ms;
     res.recipient_ids = {peer_opt->id};
+    return res;
+}
+
+StoredMessageResult Store::store_private_message(std::int64_t sender_id,
+                                                 const std::string& client_message_id,
+                                                 const std::string& recipient_canonical,
+                                                 const std::string& body,
+                                                 const std::string& body_sha256,
+                                                 std::int64_t now_ms) {
+    StoredMessageResult res;
+    std::string err;
+    Transaction tx(db_);
+    if (!tx.begin_immediate(err)) {
+        res.status = StoreStatus::InternalError;
+        res.error_code = "DB_ERROR";
+        res.error_message = err;
+        return res;
+    }
+
+    res = store_private_message_in_tx(
+        sender_id, client_message_id, recipient_canonical, body, body_sha256, now_ms);
+    if (res.status != StoreStatus::Ok && res.status != StoreStatus::Duplicate) {
+        tx.rollback();
+        return res;
+    }
+
+    const auto tx_commit_start = cx::common::steady_now_us();
+    if (!tx.commit(err)) {
+        tx.rollback();
+        res = StoredMessageResult{};
+        res.status = StoreStatus::InternalError;
+        res.error_code = "DB_ERROR";
+        res.error_message = err;
+        return res;
+    }
+    if (metrics_ && res.status == StoreStatus::Ok) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
+    }
     return res;
 }
 
@@ -472,41 +537,41 @@ StoredMessageResult Store::store_group_message(std::int64_t sender_id,
     std::int64_t group_id = 0;
     std::string group_name;
     {
-        Statement gstmt;
-        if (!gstmt.prepare(db_.handle(),
-                           "SELECT id, name FROM groups WHERE name_canonical = ? AND deleted_at_ms IS NULL;",
-                           err)) {
+        if (!prepare_once(hot_.grp_find,
+                          "SELECT id, name FROM groups WHERE name_canonical = ? AND deleted_at_ms IS NULL;",
+                          err)) {
             res.status = StoreStatus::InternalError;
             res.error_code = "DB_ERROR";
             res.error_message = err;
             return res;
         }
-        gstmt.bind_text(1, group_canonical);
-        if (gstmt.step(err) != Statement::StepResult::Row) {
+        StatementResetGuard guard(hot_.grp_find);
+        hot_.grp_find.bind_text(1, group_canonical);
+        if (hot_.grp_find.step(err) != Statement::StepResult::Row) {
             res.status = StoreStatus::NotFound;
             res.error_code = "GROUP_NOT_FOUND";
             res.error_message = "Group does not exist";
             return res;
         }
-        group_id = gstmt.col_int64(0);
-        group_name = gstmt.col_text(1);
+        group_id = hot_.grp_find.col_int64(0);
+        group_name = hot_.grp_find.col_text(1);
     }
 
     // Must be an active member
     {
-        Statement mstmt;
-        if (!mstmt.prepare(db_.handle(),
-                           "SELECT role FROM group_membership_periods "
-                           "WHERE group_id = ? AND user_id = ? AND left_at_ms IS NULL;",
-                           err)) {
+        if (!prepare_once(hot_.grp_chk_member,
+                          "SELECT role FROM group_membership_periods "
+                          "WHERE group_id = ? AND user_id = ? AND left_at_ms IS NULL;",
+                          err)) {
             res.status = StoreStatus::InternalError;
             res.error_code = "DB_ERROR";
             res.error_message = err;
             return res;
         }
-        mstmt.bind_int64(1, group_id);
-        mstmt.bind_int64(2, sender_id);
-        if (mstmt.step(err) != Statement::StepResult::Row) {
+        StatementResetGuard guard(hot_.grp_chk_member);
+        hot_.grp_chk_member.bind_int64(1, group_id);
+        hot_.grp_chk_member.bind_int64(2, sender_id);
+        if (hot_.grp_chk_member.step(err) != Statement::StepResult::Row) {
             res.status = StoreStatus::Forbidden;
             res.error_code = "FORBIDDEN";
             res.error_message = "You are not an active member of this group";
@@ -516,34 +581,35 @@ StoredMessageResult Store::store_group_message(std::int64_t sender_id,
 
     // Idempotency check
     {
-        Statement chk;
-        if (!chk.prepare(db_.handle(),
-                         "SELECT id, conv_type, group_id, body_sha256, created_at_ms "
-                         "FROM messages WHERE sender_id = ? AND client_message_id = ?;",
-                         err)) {
+        if (!prepare_once(hot_.grp_chk_idemp,
+                          "SELECT id, conv_type, group_id, body_sha256, created_at_ms "
+                          "FROM messages WHERE sender_id = ? AND client_message_id = ?;",
+                          err)) {
             res.status = StoreStatus::InternalError;
             res.error_code = "DB_ERROR";
             res.error_message = err;
             return res;
         }
-        chk.bind_int64(1, sender_id);
-        chk.bind_text(2, client_message_id);
-        if (chk.step(err) == Statement::StepResult::Row) {
-            const std::int64_t existing_id = chk.col_int64(0);
-            const std::string existing_type = chk.col_text(1);
-            const std::int64_t existing_group = chk.col_is_null(2) ? 0 : chk.col_int64(2);
-            const std::string existing_hash = chk.col_text(3);
-            const std::int64_t existing_ts = chk.col_int64(4);
+        StatementResetGuard guard(hot_.grp_chk_idemp);
+        hot_.grp_chk_idemp.bind_int64(1, sender_id);
+        hot_.grp_chk_idemp.bind_text(2, client_message_id);
+        if (hot_.grp_chk_idemp.step(err) == Statement::StepResult::Row) {
+            const std::int64_t existing_id = hot_.grp_chk_idemp.col_int64(0);
+            const std::string existing_type = hot_.grp_chk_idemp.col_text(1);
+            const std::int64_t existing_group =
+                hot_.grp_chk_idemp.col_is_null(2) ? 0 : hot_.grp_chk_idemp.col_int64(2);
+            const std::string existing_hash = hot_.grp_chk_idemp.col_text(3);
+            const std::int64_t existing_ts = hot_.grp_chk_idemp.col_int64(4);
             if (existing_type == "group" && existing_group == group_id &&
                 existing_hash == body_sha256) {
-                Statement rstmt;
-                if (rstmt.prepare(db_.handle(),
-                                  "SELECT recipient_id FROM message_recipients "
-                                  "WHERE message_id = ? AND cancelled = 0;",
-                                  err)) {
-                    rstmt.bind_int64(1, existing_id);
-                    while (rstmt.step(err) == Statement::StepResult::Row) {
-                        res.recipient_ids.push_back(rstmt.col_int64(0));
+                if (prepare_once(hot_.grp_list_recips,
+                                 "SELECT recipient_id FROM message_recipients "
+                                 "WHERE message_id = ? AND cancelled = 0;",
+                                 err)) {
+                    StatementResetGuard rguard(hot_.grp_list_recips);
+                    hot_.grp_list_recips.bind_int64(1, existing_id);
+                    while (hot_.grp_list_recips.step(err) == Statement::StepResult::Row) {
+                        res.recipient_ids.push_back(hot_.grp_list_recips.col_int64(0));
                     }
                 }
                 tx.commit(err);
@@ -566,70 +632,79 @@ StoredMessageResult Store::store_group_message(std::int64_t sender_id,
         }
     }
 
-    Statement ins_msg;
-    if (!ins_msg.prepare(db_.handle(),
-                         "INSERT INTO messages(sender_id, client_message_id, conv_type, peer_user_id, "
-                         "group_id, body, body_sha256, created_at_ms) "
-                         "VALUES(?, ?, 'group', NULL, ?, ?, ?, ?);",
-                         err)) {
+    if (!prepare_once(hot_.grp_ins_msg,
+                      "INSERT INTO messages(sender_id, client_message_id, conv_type, peer_user_id, "
+                      "group_id, body, body_sha256, created_at_ms) "
+                      "VALUES(?, ?, 'group', NULL, ?, ?, ?, ?);",
+                      err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
     }
-    ins_msg.bind_int64(1, sender_id);
-    ins_msg.bind_text(2, client_message_id);
-    ins_msg.bind_int64(3, group_id);
-    ins_msg.bind_text(4, body);
-    ins_msg.bind_text(5, body_sha256);
-    ins_msg.bind_int64(6, now_ms);
-    if (ins_msg.step(err) == Statement::StepResult::Error) {
-        res.status = StoreStatus::InternalError;
-        res.error_code = "DB_ERROR";
-        res.error_message = err;
-        return res;
+    {
+        StatementResetGuard guard(hot_.grp_ins_msg);
+        hot_.grp_ins_msg.bind_int64(1, sender_id);
+        hot_.grp_ins_msg.bind_text(2, client_message_id);
+        hot_.grp_ins_msg.bind_int64(3, group_id);
+        hot_.grp_ins_msg.bind_text(4, body);
+        hot_.grp_ins_msg.bind_text(5, body_sha256);
+        hot_.grp_ins_msg.bind_int64(6, now_ms);
+        if (hot_.grp_ins_msg.step(err) == Statement::StepResult::Error) {
+            res.status = StoreStatus::InternalError;
+            res.error_code = "DB_ERROR";
+            res.error_message = err;
+            return res;
+        }
     }
 
     const std::int64_t msg_id = db_.last_insert_rowid();
 
     // Snapshot all eligible active recipients atomically within the commit transaction
-    Statement ins_snap;
-    if (!ins_snap.prepare(db_.handle(),
-                          "INSERT INTO message_recipients(message_id, recipient_id, status, stored_at_ms, cancelled) "
-                          "SELECT ?, user_id, 0, ?, 0 FROM group_membership_periods "
-                          "WHERE group_id = ? AND left_at_ms IS NULL AND user_id != ?;",
-                          err)) {
-        res.status = StoreStatus::InternalError;
-        res.error_code = "DB_ERROR";
-        res.error_message = err;
-        return res;
-    }
-    ins_snap.bind_int64(1, msg_id);
-    ins_snap.bind_int64(2, now_ms);
-    ins_snap.bind_int64(3, group_id);
-    ins_snap.bind_int64(4, sender_id);
-    if (ins_snap.step(err) == Statement::StepResult::Error) {
-        res.status = StoreStatus::InternalError;
-        res.error_code = "DB_ERROR";
-        res.error_message = err;
-        return res;
-    }
-
-    Statement rstmt;
-    if (rstmt.prepare(db_.handle(),
-                      "SELECT recipient_id FROM message_recipients WHERE message_id = ? AND cancelled = 0;",
+    if (!prepare_once(hot_.grp_ins_snap,
+                      "INSERT INTO message_recipients(message_id, recipient_id, status, stored_at_ms, cancelled) "
+                      "SELECT ?, user_id, 0, ?, 0 FROM group_membership_periods "
+                      "WHERE group_id = ? AND left_at_ms IS NULL AND user_id != ?;",
                       err)) {
-        rstmt.bind_int64(1, msg_id);
-        while (rstmt.step(err) == Statement::StepResult::Row) {
-            res.recipient_ids.push_back(rstmt.col_int64(0));
+        res.status = StoreStatus::InternalError;
+        res.error_code = "DB_ERROR";
+        res.error_message = err;
+        return res;
+    }
+    {
+        StatementResetGuard guard(hot_.grp_ins_snap);
+        hot_.grp_ins_snap.bind_int64(1, msg_id);
+        hot_.grp_ins_snap.bind_int64(2, now_ms);
+        hot_.grp_ins_snap.bind_int64(3, group_id);
+        hot_.grp_ins_snap.bind_int64(4, sender_id);
+        if (hot_.grp_ins_snap.step(err) == Statement::StepResult::Error) {
+            res.status = StoreStatus::InternalError;
+            res.error_code = "DB_ERROR";
+            res.error_message = err;
+            return res;
         }
     }
 
+    if (prepare_once(hot_.grp_list_recips,
+                     "SELECT recipient_id FROM message_recipients WHERE message_id = ? AND cancelled = 0;",
+                     err)) {
+        StatementResetGuard guard(hot_.grp_list_recips);
+        hot_.grp_list_recips.bind_int64(1, msg_id);
+        while (hot_.grp_list_recips.step(err) == Statement::StepResult::Row) {
+            res.recipient_ids.push_back(hot_.grp_list_recips.col_int64(0));
+        }
+    }
+
+    const auto tx_commit_start = cx::common::steady_now_us();
     if (!tx.commit(err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
+    }
+    if (metrics_) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
     }
 
     res.status = StoreStatus::Ok;
@@ -712,11 +787,16 @@ ActionResult Store::create_group(std::int64_t owner_id,
         return res;
     }
 
+    const auto tx_commit_start = cx::common::steady_now_us();
     if (!tx.commit(err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
+    }
+    if (metrics_) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
     }
 
     res.status = StoreStatus::Ok;
@@ -851,11 +931,16 @@ ActionResult Store::invite_to_group(std::int64_t actor_id,
         return res;
     }
 
+    const auto tx_commit_start = cx::common::steady_now_us();
     if (!tx.commit(err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
+    }
+    if (metrics_) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
     }
 
     res.status = StoreStatus::Ok;
@@ -972,11 +1057,16 @@ ActionResult Store::respond_group_invite(std::int64_t user_id,
     }
 
     auto notify = active_group_member_ids(group_id);
+    const auto tx_commit_start = cx::common::steady_now_us();
     if (!tx.commit(err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
+    }
+    if (metrics_) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
     }
 
     res.status = StoreStatus::Ok;
@@ -1128,11 +1218,16 @@ ActionResult Store::leave_group(std::int64_t user_id,
     }
 
     auto remaining = active_group_member_ids(group_id);
+    const auto tx_commit_start = cx::common::steady_now_us();
     if (!tx.commit(err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
+    }
+    if (metrics_) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
     }
 
     res.status = StoreStatus::Ok;
@@ -1300,11 +1395,16 @@ ActionResult Store::remove_group_member(std::int64_t actor_id,
     auto notify = active_group_member_ids(group_id);
     notify.push_back(target_opt->id);
 
+    const auto tx_commit_start = cx::common::steady_now_us();
     if (!tx.commit(err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
+    }
+    if (metrics_) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
     }
 
     res.status = StoreStatus::Ok;
@@ -1457,11 +1557,16 @@ ActionResult Store::transfer_group_ownership(std::int64_t actor_id,
     }
 
     auto notify = active_group_member_ids(group_id);
+    const auto tx_commit_start = cx::common::steady_now_us();
     if (!tx.commit(err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
+    }
+    if (metrics_) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
     }
 
     res.status = StoreStatus::Ok;
@@ -1569,11 +1674,16 @@ ActionResult Store::set_group_member_role(std::int64_t actor_id,
     }
 
     auto notify = active_group_member_ids(group_id);
+    const auto tx_commit_start = cx::common::steady_now_us();
     if (!tx.commit(err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
+    }
+    if (metrics_) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
     }
 
     res.status = StoreStatus::Ok;
@@ -1691,11 +1801,16 @@ ActionResult Store::delete_group(std::int64_t actor_id,
         cancel_all.step(err);
     }
 
+    const auto tx_commit_start = cx::common::steady_now_us();
     if (!tx.commit(err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
+    }
+    if (metrics_) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
     }
 
     res.status = StoreStatus::Ok;
@@ -1907,53 +2022,70 @@ ORDER BY m.id ASC;
     return out;
 }
 
-std::vector<ReceiptTransition> Store::mark_delivered(std::int64_t recipient_id,
-                                                     const std::vector<std::int64_t>& message_ids,
-                                                     std::int64_t now_ms) {
-    std::vector<ReceiptTransition> transitions;
-    if (message_ids.empty()) return transitions;
+BatchDeliveredResult Store::mark_delivered_in_tx(std::int64_t recipient_id,
+                                                   const std::vector<std::int64_t>& message_ids,
+                                                   std::int64_t now_ms) {
+    BatchDeliveredResult res;
+    if (message_ids.empty()) return res;
 
     std::string err;
-    Transaction tx(db_);
-    if (!tx.begin_immediate(err)) return transitions;
-
     auto recip_opt = find_user_by_id(recipient_id);
     const std::string recip_name = recip_opt ? recip_opt->username : "";
 
-    Statement sel;
-    Statement upd;
-    if (!sel.prepare(db_.handle(),
-                     "SELECT m.sender_id, m.conv_type, COALESCE(su.username, ''), COALESCE(g.name, ''), r.status "
-                     "FROM message_recipients r "
-                     "JOIN messages m ON m.id = r.message_id "
-                     "JOIN users su ON su.id = m.sender_id "
-                     "LEFT JOIN groups g ON g.id = m.group_id "
-                     "WHERE r.message_id = ? AND r.recipient_id = ? AND r.cancelled = 0;",
-                     err) ||
-        !upd.prepare(db_.handle(),
-                     "UPDATE message_recipients SET status = 1, delivered_at_ms = ? "
-                     "WHERE message_id = ? AND recipient_id = ? AND cancelled = 0 AND status < 1;",
-                     err)) {
-        return transitions;
+    if (!prepare_once(hot_.mark_deliv_sel,
+                      "SELECT m.sender_id, m.conv_type, COALESCE(su.username, ''), COALESCE(g.name, ''), r.status "
+                      "FROM message_recipients r "
+                      "JOIN messages m ON m.id = r.message_id "
+                      "JOIN users su ON su.id = m.sender_id "
+                      "LEFT JOIN groups g ON g.id = m.group_id "
+                      "WHERE r.message_id = ? AND r.recipient_id = ? AND r.cancelled = 0;",
+                      err) ||
+        !prepare_once(hot_.mark_deliv_upd,
+                      "UPDATE message_recipients SET status = 1, delivered_at_ms = ? "
+                      "WHERE message_id = ? AND recipient_id = ? AND cancelled = 0 AND status < 1;",
+                      err)) {
+        res.ok = false;
+        res.error_message = err;
+        return res;
     }
 
     for (std::int64_t msg_id : message_ids) {
-        sel.reset();
-        sel.bind_int64(1, msg_id);
-        sel.bind_int64(2, recipient_id);
-        if (sel.step(err) != Statement::StepResult::Row) continue;
+        std::int64_t sender_id = 0;
+        std::string conv_type;
+        std::string group_name;
+        int cur_status = 0;
+        {
+            StatementResetGuard sel_guard(hot_.mark_deliv_sel);
+            hot_.mark_deliv_sel.bind_int64(1, msg_id);
+            hot_.mark_deliv_sel.bind_int64(2, recipient_id);
+            const auto step_res = hot_.mark_deliv_sel.step(err);
+            if (step_res == Statement::StepResult::Error) {
+                res.ok = false;
+                res.error_message = err;
+                res.transitions.clear();
+                return res;
+            }
+            if (step_res != Statement::StepResult::Row) continue;
 
-        const std::int64_t sender_id = sel.col_int64(0);
-        const std::string conv_type = sel.col_text(1);
-        const std::string group_name = sel.col_text(3);
-        const int cur_status = sel.col_int(4);
+            sender_id = hot_.mark_deliv_sel.col_int64(0);
+            conv_type = hot_.mark_deliv_sel.col_text(1);
+            group_name = hot_.mark_deliv_sel.col_text(3);
+            cur_status = hot_.mark_deliv_sel.col_int(4);
+        }
         if (cur_status >= 1) continue;
 
-        upd.reset();
-        upd.bind_int64(1, now_ms);
-        upd.bind_int64(2, msg_id);
-        upd.bind_int64(3, recipient_id);
-        if (upd.step(err) != Statement::StepResult::Error && db_.changes() > 0) {
+        StatementResetGuard upd_guard(hot_.mark_deliv_upd);
+        hot_.mark_deliv_upd.bind_int64(1, now_ms);
+        hot_.mark_deliv_upd.bind_int64(2, msg_id);
+        hot_.mark_deliv_upd.bind_int64(3, recipient_id);
+        const auto upd_res = hot_.mark_deliv_upd.step(err);
+        if (upd_res == Statement::StepResult::Error) {
+            res.ok = false;
+            res.error_message = err;
+            res.transitions.clear();
+            return res;
+        }
+        if (db_.changes() > 0) {
             ReceiptTransition t;
             t.message_id = msg_id;
             t.sender_id = sender_id;
@@ -1962,14 +2094,131 @@ std::vector<ReceiptTransition> Store::mark_delivered(std::int64_t recipient_id,
             t.recipient_username = recip_name;
             t.new_status = 1;
             t.updated_at_ms = now_ms;
-            transitions.push_back(std::move(t));
+            res.transitions.push_back(std::move(t));
+        }
+    }
+    return res;
+}
+
+std::vector<ReceiptTransition> Store::mark_delivered(std::int64_t recipient_id,
+                                                     const std::vector<std::int64_t>& message_ids,
+                                                     std::int64_t now_ms) {
+    if (message_ids.empty()) return {};
+
+    std::string err;
+    Transaction tx(db_);
+    if (!tx.begin_immediate(err)) return {};
+
+    BatchDeliveredResult res = mark_delivered_in_tx(recipient_id, message_ids, now_ms);
+    if (!res.ok) {
+        tx.rollback();
+        return {};
+    }
+
+    const auto tx_commit_start = cx::common::steady_now_us();
+    if (!tx.commit(err)) {
+        tx.rollback();
+        return {};
+    }
+    if (metrics_) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
+    }
+    return res.transitions;
+}
+
+bool Store::execute_write_batch(const std::vector<BatchWriteItem>& items,
+                                std::vector<BatchWriteResult>& out_results,
+                                std::string& out_commit_err) {
+    out_commit_err.clear();
+    out_results.clear();
+    out_results.resize(items.size());
+    if (items.empty()) return true;
+
+    auto fail_all = [&](const std::string& err_msg) {
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            if (items[i].kind == BatchWriteItem::Kind::PrivateMessage) {
+                out_results[i].priv = StoredMessageResult{};
+                out_results[i].priv.status = StoreStatus::InternalError;
+                out_results[i].priv.error_code = "DB_ERROR";
+                out_results[i].priv.error_message = err_msg;
+            } else {
+                out_results[i].deliv.transitions.clear();
+                out_results[i].deliv.ok = false;
+                out_results[i].deliv.error_message = err_msg;
+            }
+        }
+    };
+
+    Transaction tx(db_);
+    if (!tx.begin_immediate(out_commit_err)) {
+        fail_all(out_commit_err);
+        return false;
+    }
+
+    const bool use_savepoints = items.size() > 1;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        std::string sp_err;
+        if (use_savepoints && !db_.savepoint(sp_err)) {
+            if (items[i].kind == BatchWriteItem::Kind::PrivateMessage) {
+                out_results[i].priv.status = StoreStatus::InternalError;
+                out_results[i].priv.error_code = "DB_ERROR";
+                out_results[i].priv.error_message = sp_err;
+            } else {
+                out_results[i].deliv.ok = false;
+                out_results[i].deliv.error_message = sp_err;
+            }
+            continue;
+        }
+
+        if (items[i].kind == BatchWriteItem::Kind::PrivateMessage) {
+            const auto& req = items[i].priv;
+            out_results[i].priv = store_private_message_in_tx(req.sender_id,
+                                                              req.client_message_id,
+                                                              req.recipient_canonical,
+                                                              req.body,
+                                                              req.body_sha256,
+                                                              req.now_ms);
+            if (use_savepoints) {
+                const auto st = out_results[i].priv.status;
+                if (st != StoreStatus::Ok && st != StoreStatus::Duplicate) {
+                    db_.rollback_to_savepoint();
+                } else {
+                    db_.release_savepoint(sp_err);
+                }
+            } else if (out_results[i].priv.status != StoreStatus::Ok &&
+                       out_results[i].priv.status != StoreStatus::Duplicate) {
+                tx.rollback();
+                return true;
+            }
+        } else {
+            const auto& req = items[i].deliv;
+            out_results[i].deliv =
+                mark_delivered_in_tx(req.recipient_id, req.message_ids, req.now_ms);
+            if (use_savepoints) {
+                if (!out_results[i].deliv.ok) {
+                    db_.rollback_to_savepoint();
+                } else {
+                    db_.release_savepoint(sp_err);
+                }
+            } else if (!out_results[i].deliv.ok) {
+                tx.rollback();
+                return true;
+            }
         }
     }
 
-    if (!tx.commit(err)) {
-        transitions.clear();
+    const auto tx_commit_start = cx::common::steady_now_us();
+    if (!tx.commit(out_commit_err)) {
+        tx.rollback();
+        fail_all(out_commit_err);
+        return false;
     }
-    return transitions;
+    if (metrics_) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
+    }
+    return true;
 }
 
 ActionResult Store::mark_conversation_read(std::int64_t reader_id,
@@ -2129,11 +2378,16 @@ ActionResult Store::mark_conversation_read(std::int64_t reader_id,
         }
     }
 
+    const auto tx_commit_start = cx::common::steady_now_us();
     if (!tx.commit(err)) {
         res.status = StoreStatus::InternalError;
         res.error_code = "DB_ERROR";
         res.error_message = err;
         return res;
+    }
+    if (metrics_) {
+        const auto dt = cx::common::steady_now_us() - tx_commit_start;
+        if (dt >= 0) metrics_->record_db_tx_commit_us(static_cast<std::uint64_t>(dt));
     }
     res.status = StoreStatus::Ok;
     res.group_id = group_id;
